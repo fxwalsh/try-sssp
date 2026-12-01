@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang=en>
+<head>
+  <meta charset=UTF-8 />
+  <meta name=viewport content=width=device-width,initial-scale=1 />
+  <title>Arduino Web Serial Monitor</title>
+  <link rel=stylesheet href=./serial-monitor.css />
+</head>
+<body>
+  <main class=app>
+    <h1>Arduino Serial Stream</h1>
+    <div class=controls>
+      <button id=connectButton>Connect</button>
+      <button id=disconnectButton class=secondary disabled>Disconnect</button>
+      <button id=clearButton class=secondary>Clear Log</button>
+      <span id=info>Baud: 115200</span>
+    </div>
+    <div class=status id=status>Disconnected</div>
+
+    <section class=grid>
+      <article class=card><div class=label>Light</div><div id=light class=value>-</div></article>
+      <article class=card><div class=label>Sound</div><div id=sound class=value>-</div></article>
+      <article class=card><div class=label>Rotary</div><div id=rotary class=value>-</div></article>
+      <article class=card><div class=label>Button</div><div id=button class=value>-</div></article>
+    </section>
+
+    <pre id=log aria-live=polite></pre>
+  </main>
+
+  <script>
+const BAUD=115200;
+const c=document.getElementById('connectButton');
+const d=document.getElementById('disconnectButton');
+const x=document.getElementById('clearButton');
+const s=document.getElementById('status');
+const g=document.getElementById('log');
+const L=document.getElementById('light');
+const N=document.getElementById('sound');
+const R=document.getElementById('rotary');
+const B=document.getElementById('button');
+let p,r,on=false;
+const st=t=>s.textContent=t;
+const flag=v=>{c.disabled=v;d.disabled=!v};
+const row=t=>{g.textContent+=t+'\n';g.scrollTop=g.scrollHeight};
+const reset=()=>{L.textContent='-';N.textContent='-';R.textContent='-';B.textContent='-'};
+const paint=o=>{
+  L.textContent=o.light??'-';N.textContent=o.sound??'-';R.textContent=o.rotary??'-';
+  B.textContent=o.button===true?'Pressed':o.button===false?'Released':'-';
+};
+const parse=t=>{
+  const m=t.trim();if(!m)return;row(m);
+  try{paint(JSON.parse(m))}catch{}
+};
+const loop=async()=>{
+  const td=new TextDecoder();let b='';
+  while(p&&p.readable&&on){
+    r=p.readable.getReader();
+    try{while(on){
+      const {value,done}=await r.read();if(done)break;
+      b+=td.decode(value,{stream:true});
+      const a=b.split(/\r?\n/);b=a.pop()||'';for(const l of a)parse(l);
+    }}finally{r.releaseLock();r=undefined}
+  }
+};
+const off=async()=>{
+  on=false;if(r)await r.cancel();if(p)await p.close();
+  p=undefined;flag(false);st('Disconnected');
+};
+const onClick=async()=>{
+  if(!('serial' in navigator)){st('Web Serial unavailable');return}
+  try{p=await navigator.serial.requestPort();await p.open({baudRate:BAUD});
+    on=true;flag(true);st('Connected');loop().catch(async e=>{row('[error] '+e.message);await off()})
+  }catch(e){st('Connect failed: '+e.message)}
+};
+c.addEventListener('click',onClick);
+d.addEventListener('click',()=>off().catch(e=>st('Disconnect failed: '+e.message)));
+x.addEventListener('click',()=>{g.textContent='';reset()});
+navigator.serial?.addEventListener('disconnect',()=>{if(p)off().catch(()=>{})});
+reset();
+flag(false);
+  </script>
+</body>
+</html>
+

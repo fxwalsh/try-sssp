@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grove sensor monitor</title>
+  <style>
+    :root { color-scheme: light; font-family: 'DM Sans', system-ui, sans-serif; color: #14271d; background: #f1f5ef; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 55rem; margin: 0 auto; padding: clamp(2rem, 7vw, 5rem) 1.25rem; }
+    h1 { margin: 0 0 .6rem; font-size: clamp(2rem, 6vw, 3.75rem); letter-spacing: -.05em; line-height: 1.05; }
+    p { line-height: 1.5; }
+    header p, .note { color: #465b50; }
+    .connection { display: flex; gap: .75rem 1rem; align-items: center; flex-wrap: wrap; margin: 2rem 0 1rem; }
+    .connection p { margin: 0; }
+    button { border: 1px solid #195237; border-radius: .55rem; background: #195237; color: #fff; padding: .7rem 1rem; font: inherit; font-weight: 650; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    button:focus-visible { outline: 3px solid #367c58; outline-offset: 3px; }
+    .readings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: .8rem; }
+    article { min-width: 0; background: #fff; border: 1px solid #d9e4d8; border-radius: .8rem; padding: 1rem 1.2rem; }
+    h2 { margin: 0; font-size: 1rem; }
+    .reading { display: block; font-size: 2rem; font-weight: 700; font-variant-numeric: tabular-nums; margin: .4rem 0; }
+    meter { width: 100%; height: .9rem; accent-color: #26734a; }
+    meter::-webkit-meter-optimum-value { background: #26734a; }
+    .note { font-size: .88rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Grove sensor monitor</h1>
+      <p>Upload the GroveSerial sketch, close Arduino Serial Monitor, then connect your kit over USB.</p>
+    </header>
+    <div class="connection">
+      <button id="connection" type="button">Connect Grove kit</button>
+      <p id="status" role="status">Waiting for a connection.</p>
+    </div>
+    <section class="readings" aria-label="Sensor readings">
+      <article>
+        <h2>Light</h2>
+        <span id="light" class="reading">—</span>
+        <meter id="light-meter" aria-label="Light" min="0" max="1023" value="0"></meter>
+      </article>
+      <article>
+        <h2>Sound</h2>
+        <span id="sound" class="reading">—</span>
+        <meter id="sound-meter" aria-label="Sound" min="0" max="1023" value="0"></meter>
+      </article>
+      <article>
+        <h2>Rotary knob</h2>
+        <span id="rotary" class="reading">—</span>
+        <meter id="rotary-meter" aria-label="Rotary knob" min="0" max="1023" value="0"></meter>
+      </article>
+      <article>
+        <h2>Button</h2>
+        <span id="button" class="reading">—</span>
+      </article>
+    </section>
+    <p class="note">Analog readings use a 0–1023 scale. Sound shows the change in microphone signal over 30 ms.</p>
+    <section aria-labelledby="mqtt-heading">
+      <h2 id="mqtt-heading">HiveMQ publishing</h2>
+      <p class="note">Sends the latest rotary reading to the public topic <code>/fxwalsh/rotary</code> every 5 seconds while connected.</p>
+      <p id="mqtt-status" role="status">Connect the kit to start publishing.</p>
+    </section>
+  </main>
+  <script src="https://unpkg.com/mqtt@5.16.1/dist/mqtt.min.js"></script>
+  <script>
+    const baudRate = 115200;
+    const mqttEndpoint = 'wss://broker.hivemq.com:8884/mqtt';
+    const rotaryTopic = '/fxwalsh/rotary';
+    const publishInterval = 5000;
+    const connection = document.querySelector('#connection');
+    const status = document.querySelector('#status');
+    const mqttStatus = document.querySelector('#mqtt-status');
+    const analogReadings = ['light', 'sound', 'rotary'].map((key) => ({
+      key,
+      value: document.getElementById(key),
+      meter: document.getElementById(`${key}-meter`),
+    }));
+    const buttonReading = document.querySelector('#button');
+    const serial = navigator.serial;
+    let reader;
+    let disconnectRequested = false;
+
+    function showReadings(sample) {
+      for (const { key, value, meter } of analogReadings) {
+        value.textContent = sample?.[key] ?? '—';
+        meter.value = sample?.[key] ?? 0;
+      }
+      buttonReading.textContent = sample ? (sample.button ? 'Pressed' : 'Released') : '—';
+    }
+
+    function parseReading(line) {
+      let sample;
+      try {
+        sample = JSON.parse(line);
+      } catch {
+        return null;
+      }
+      const valid = typeof sample?.button === 'boolean' && analogReadings.every(({ key }) => (
+        Number.isInteger(sample[key]) && sample[key] >= 0 && sample[key] <= 1023
+      ));
+      return valid ? sample : null;
+    }
+
+    function startRotaryPublisher() {
+      let client;
+      try {
+        client = window.mqtt.connect(mqttEndpoint, {
+          reconnectPeriod: publishInterval,
+          queueQoSZero: false,
+        });
+      } catch {
+        mqttStatus.textContent = 'Could not start MQTT. Check your internet connection and reload the page.';
+        return;
+      }
+
+      let rotary;
+      let receivedAt;
+      let stopped = false;
+      mqttStatus.textContent = 'Connecting to HiveMQ…';
+      client.on('connect', () => {
+        if (!stopped) mqttStatus.textContent = 'Connected to HiveMQ. Waiting to send a reading…';
+      });
+      client.on('close', () => {
+        if (!stopped) mqttStatus.textContent = 'HiveMQ disconnected. Reconnecting…';
+      });
+      client.on('error', () => {
+        if (!stopped) mqttStatus.textContent = 'HiveMQ connection error. Check your internet connection.';
+      });
+
+      const timer = setInterval(() => {
+        if (!client.connected) return;
+        if (rotary === undefined || performance.now() - receivedAt >= publishInterval) {
+          mqttStatus.textContent = 'Connected to HiveMQ. Waiting for a fresh rotary reading…';
+          return;
+        }
+        const payload = String(rotary);
+        client.publish(rotaryTopic, payload, { qos: 0, retain: false }, (error) => {
+          if (stopped || !client.connected) return;
+          mqttStatus.textContent = error ? 'Could not send the rotary reading.' : `Last sent to HiveMQ: ${payload}`;
+        });
+      }, publishInterval);
+
+      return {
+        update(value) {
+          rotary = value;
+          receivedAt = performance.now();
+        },
+        stop() {
+          stopped = true;
+          clearInterval(timer);
+          client.end(true);
+        },
+      };
+    }
+
+    async function connect() {
+      connection.disabled = true;
+      disconnectRequested = false;
+      let port;
+      let opened = false;
+      let waitingForData;
+      let rotaryPublisher;
+      let endMessage = 'Disconnected.';
+
+      try {
+        port = await serial.requestPort();
+        status.textContent = 'Opening the serial port…';
+        await port.open({ baudRate });
+        opened = true;
+        reader = port.readable.getReader();
+        rotaryPublisher = startRotaryPublisher();
+        connection.textContent = 'Disconnect';
+        connection.disabled = false;
+        status.textContent = 'Connected. Waiting for readings…';
+        waitingForData = setTimeout(() => {
+          status.textContent = 'No readings yet. Check that the GroveSerial sketch is uploaded.';
+        }, 4000);
+
+        const decoder = new TextDecoder();
+        let pending = '';
+        while (!disconnectRequested) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          // USB chunks can contain partial lines or several complete readings.
+          pending += decoder.decode(value, { stream: true });
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          if (pending.length > 1024) pending = '';
+
+          for (const line of lines) {
+            const sample = parseReading(line);
+            if (sample) {
+              clearTimeout(waitingForData);
+              if (status.textContent !== 'Receiving live readings.') {
+                status.textContent = 'Receiving live readings.';
+              }
+              showReadings(sample);
+              rotaryPublisher?.update(sample.rotary);
+            }
+          }
+        }
+      } catch (error) {
+        if (!disconnectRequested) {
+          if (opened) {
+            endMessage = 'Serial connection lost. Check the USB cable and reconnect.';
+          } else if (error.name === 'NotFoundError') {
+            endMessage = 'No serial port selected.';
+          } else {
+            endMessage = 'Could not open the port. Close Arduino Serial Monitor and try again.';
+          }
+        }
+      } finally {
+        connection.disabled = true;
+        rotaryPublisher?.stop();
+        if (opened) mqttStatus.textContent = 'Connect the kit to start publishing.';
+        clearTimeout(waitingForData);
+        reader?.releaseLock();
+        reader = undefined;
+        if (opened) {
+          try {
+            await port.close();
+          } catch {
+            // An unplugged device can close its port before this cleanup runs.
+          }
+        }
+        showReadings(null);
+        status.textContent = endMessage;
+        connection.textContent = 'Connect Grove kit';
+        connection.disabled = false;
+      }
+    }
+
+    connection.addEventListener('click', async () => {
+      if (!reader) {
+        await connect();
+        return;
+      }
+      disconnectRequested = true;
+      connection.disabled = true;
+      try {
+        await reader.cancel();
+      } catch {
+        // The read loop handles a simultaneous USB disconnect.
+      }
+    });
+
+    if (!serial) {
+      connection.disabled = true;
+      status.textContent = 'Open this page directly in desktop Chrome or Edge. For a local server, use localhost.';
+    }
+  </script>
+</body>
+</html>
